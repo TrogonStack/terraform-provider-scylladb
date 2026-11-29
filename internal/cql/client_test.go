@@ -69,7 +69,7 @@ func TestTLSRequiresVerifiedServerAndClientCertificateExchange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dialer := mutualTLSDialer{serverName: tc.serverName, roots: roots, cert: server.TLS.Certificates[0], timeout: time.Second}
+			dialer := verifiedTLSDialer{serverName: tc.serverName, roots: roots, cert: server.TLS.Certificates[0], timeout: time.Second}
 			conn, err := dialer.DialHost(t.Context(), host)
 			if conn != nil {
 				_ = conn.Conn.Close()

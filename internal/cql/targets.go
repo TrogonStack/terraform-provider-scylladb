@@ -128,11 +128,11 @@ func (c *Client) ExpandPrivileges(ctx context.Context, t Target, privileges []st
 	}
 	var version string
 	if err := c.session.Query(versionQuery, "local").ScanContext(ctx, &version); err != nil {
-		return nil, err
+		return nil, c.queryError("read database version", err)
 	}
 	all, err := nativePermissions(t, scylla, version)
 	if err != nil {
-		return nil, err
+		return nil, c.queryError("resolve database privileges", err)
 	}
 	for _, p := range privileges {
 		if p != AllPermissions {

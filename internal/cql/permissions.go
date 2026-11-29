@@ -37,7 +37,7 @@ func (c *Client) ListGrants(ctx context.Context, role string, t Target) ([]strin
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, c.queryError("read permissions", err)
 	}
 	return sortedUnique(perms), nil
 }
@@ -94,7 +94,7 @@ func (c *Client) changePermission(ctx context.Context, g Grant, add bool) error 
 		action, preposition = "GRANT", "TO"
 	}
 	q := action + " " + g.Privilege + " ON " + g.Target.clause() + " " + preposition + " " + quoted(g.Role)
-	return c.session.Query(q).ExecContext(ctx)
+	return c.queryError("change permissions", c.session.Query(q).ExecContext(ctx))
 }
 
 func (c *Client) GetBindings(ctx context.Context, t Target) (map[string][]string, error) {
@@ -109,12 +109,15 @@ func (c *Client) GetBindings(ctx context.Context, t Target) (map[string][]string
 		roles = append(roles, role)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, err
+		return nil, c.queryError("list permission roles", err)
 	}
 	bindings := make(map[string][]string)
 	for _, role := range roles {
 		perms, err := c.ListGrants(ctx, role, t)
 		if err != nil {
+			if c.passwordMode {
+				return nil, err
+			}
 			return nil, fmt.Errorf("read permissions for role %q: %w", role, err)
 		}
 		if len(perms) > 0 {
@@ -145,7 +148,7 @@ func (c *Client) ReconcileBindings(ctx context.Context, t Target, bindings map[s
 	}
 	additions, removals, err := bindingChanges(t, desired, actual)
 	if err != nil {
-		return err
+		return c.queryError("compare database permissions", err)
 	}
 	for _, g := range additions {
 		if err := c.changePermission(ctx, g, true); err != nil {
@@ -154,6 +157,9 @@ func (c *Client) ReconcileBindings(ctx context.Context, t Target, bindings map[s
 	}
 	for _, g := range removals {
 		if err := c.changePermission(ctx, g, false); err != nil {
+			if c.passwordMode {
+				return err
+			}
 			return fmt.Errorf("revoke %s from %q: %w", g.Privilege, g.Role, err)
 		}
 	}

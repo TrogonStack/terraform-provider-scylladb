@@ -6,23 +6,35 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/apache/cassandra-gocql-driver/v2"
 )
 
+type AuthenticationMode string
+
+const (
+	AuthenticationCertificate AuthenticationMode = "certificate"
+	AuthenticationPassword    AuthenticationMode = "password"
+)
+
 type Config struct {
+	AuthMode                                            AuthenticationMode
+	UsernameFile, PasswordFile                          string
 	Host, CAFile, CertFile, KeyFile, SystemAuthKeyspace string
 }
 
 type Client struct {
 	session      *gocql.Session
 	authKeyspace string
+	passwordMode bool
 }
 
 func Open(ctx context.Context, cfg Config) (*Client, error) {
@@ -37,9 +49,40 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
-	if err != nil {
-		return nil, fmt.Errorf("load client certificate and key: %w", err)
+	mode := cfg.AuthMode
+	if mode == "" {
+		mode = AuthenticationCertificate
+	}
+	if mode != AuthenticationCertificate && mode != AuthenticationPassword {
+		return nil, errors.New("auth_mode must be certificate or password")
+	}
+	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
+		return nil, errors.New("both TLS client certificate and private key files are required when either is configured")
+	}
+	if mode == AuthenticationCertificate && (cfg.UsernameFile != "" || cfg.PasswordFile != "") {
+		return nil, errors.New("password credentials cannot be configured in certificate authentication mode")
+	}
+	if mode == AuthenticationCertificate && cfg.CertFile == "" {
+		return nil, errors.New("certificate authentication requires a TLS client certificate and private key")
+	}
+	var authenticator gocql.Authenticator = certificateAuthenticator{}
+	if mode == AuthenticationPassword {
+		username, err := readCredential(cfg.UsernameFile, "username_file")
+		if err != nil {
+			return nil, err
+		}
+		password, err := readCredential(cfg.PasswordFile, "password_file")
+		if err != nil {
+			return nil, err
+		}
+		authenticator = passwordAuthenticator{username: username, password: password}
+	}
+	var cert tls.Certificate
+	if cfg.CertFile != "" {
+		cert, err = tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, errors.New("could not load matching TLS client certificate and private key")
+		}
 	}
 	ca, err := os.ReadFile(cfg.CAFile)
 	if err != nil {
@@ -57,9 +100,10 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	cluster.Events.DisableTopologyEvents = true
 	cluster.Events.DisableSchemaEvents = true
 	cluster.Metadata.CacheMode = gocql.Disabled
-	cluster.Authenticator = certificateAuthenticator{}
-	cluster.HostDialer = mutualTLSDialer{
-		serverName: host, roots: roots, cert: cert, timeout: cluster.ConnectTimeout,
+	cluster.Authenticator = authenticator
+	cluster.Logger = gocql.NewLogger(gocql.LogLevelNone)
+	cluster.HostDialer = verifiedTLSDialer{
+		serverName: host, roots: roots, cert: cert, timeout: cluster.ConnectTimeout, requirePassword: mode == AuthenticationPassword,
 	}
 
 	// The driver has a bounded connection timeout but no context-aware session constructor.
@@ -83,10 +127,33 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, ctx.Err()
 	case r := <-ready:
 		if r.err != nil {
+			if mode == AuthenticationPassword {
+				return nil, errors.New("could not connect or authenticate to the CQL endpoint; verify the endpoint, CA bundle, authentication mode and credential files")
+			}
 			return nil, fmt.Errorf("connect to CQL endpoint: %w", r.err)
 		}
-		return &Client{session: r.session, authKeyspace: keyspace}, nil
+		return &Client{session: r.session, authKeyspace: keyspace, passwordMode: mode == AuthenticationPassword}, nil
 	}
+}
+
+func readCredential(path, field string) (string, error) {
+	if path == "" {
+		return "", fmt.Errorf("%s is required for password authentication", field)
+	}
+	file, err := os.Open(path) // #nosec G304 -- Credential paths are intentionally configured by the operator.
+	if err != nil {
+		return "", fmt.Errorf("cannot open %s", field)
+	}
+	defer func() { _ = file.Close() }()
+	const limit = 64 * 1024
+	contents, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return "", fmt.Errorf("cannot read %s", field)
+	}
+	if len(contents) == 0 || len(contents) > limit || !utf8.Valid(contents) || strings.ContainsRune(string(contents), 0) {
+		return "", fmt.Errorf("%s must contain nonempty UTF-8 credentials without NUL and at most 64 KiB", field)
+	}
+	return string(contents), nil
 }
 
 func (c *Client) Close() { c.session.Close() }
@@ -124,36 +191,69 @@ func endpoint(value string) (string, int, error) {
 	return host, port, nil
 }
 
-type mutualTLSDialer struct {
-	serverName string
-	roots      *x509.CertPool
-	cert       tls.Certificate
-	timeout    time.Duration
+type verifiedTLSDialer struct {
+	serverName      string
+	roots           *x509.CertPool
+	cert            tls.Certificate
+	timeout         time.Duration
+	requirePassword bool
 }
 
-func (d mutualTLSDialer) DialHost(ctx context.Context, host *gocql.HostInfo) (*gocql.DialedHost, error) {
+func (d verifiedTLSDialer) DialHost(ctx context.Context, host *gocql.HostInfo) (*gocql.DialedHost, error) {
 	requested := false
-	config := &tls.Config{
-		MinVersion: tls.VersionTLS12, RootCAs: d.roots, ServerName: d.serverName,
-		GetClientCertificate: func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	config := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: d.roots, ServerName: d.serverName}
+	if len(d.cert.Certificate) > 0 {
+		config.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			if err := request.SupportsCertificate(&d.cert); err != nil {
 				return nil, err
 			}
 			requested = true
 			return &d.cert, nil
-		},
+		}
 	}
+
 	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: d.timeout}, Config: config}
 	conn, err := dialer.DialContext(ctx, "tcp", host.ConnectAddressAndPort())
 	if err != nil {
 		return nil, err
 	}
-	if !requested {
+	if len(d.cert.Certificate) > 0 && !requested {
 		_ = conn.Close()
 		return nil, errors.New("TLS server did not request a client certificate")
 	}
+	if d.requirePassword {
+		conn = &passwordConnection{Conn: conn}
+	}
 	return &gocql.DialedHost{Conn: conn, DisableCoalesce: true}, nil
 }
+
+type passwordAuthenticator struct {
+	username, password string
+}
+
+func (a passwordAuthenticator) Challenge(class []byte) ([]byte, gocql.Authenticator, error) {
+	if string(class) != "org.apache.cassandra.auth.PasswordAuthenticator" {
+		return nil, nil, errors.New("server requested an unsupported authenticator for password authentication")
+	}
+	auth := gocql.PasswordAuthenticator{Username: a.username, Password: a.password, AllowedAuthenticators: []string{"org.apache.cassandra.auth.PasswordAuthenticator"}}
+	token, _, err := auth.Challenge(class)
+	if err != nil {
+		return nil, nil, errors.New("could not prepare password authentication")
+	}
+	return token, passwordNegotiated{}, nil
+}
+
+func (passwordAuthenticator) Success([]byte) error {
+	return errors.New("password authentication was not negotiated")
+}
+
+type passwordNegotiated struct{}
+
+func (passwordNegotiated) Challenge([]byte) ([]byte, gocql.Authenticator, error) {
+	return nil, nil, errors.New("unexpected additional password authentication challenge")
+}
+
+func (passwordNegotiated) Success([]byte) error { return nil }
 
 type certificateAuthenticator struct{}
 
@@ -181,5 +281,26 @@ func (c *Client) exists(ctx context.Context, stmt string, args ...any) (bool, er
 	if errors.Is(err, gocql.ErrNotFound) {
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil, c.queryError("check database object", err)
+}
+
+func (c *Client) queryError(operation string, err error) error {
+	if err == nil || !c.passwordMode {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	var request gocql.RequestError
+	if errors.As(err, &request) {
+		category := "database rejected the request"
+		if request.Code() == gocql.ErrCodeUnauthorized {
+			category = "database denied authorization"
+		}
+		return fmt.Errorf("could not %s: %s (CQL code 0x%04x); inspect protected database logs for details", operation, category, request.Code())
+	}
+	return fmt.Errorf("could not %s: CQL request failed; verify connectivity and inspect protected database logs for details", operation)
 }

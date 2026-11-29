@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise a built provider against the certificate-authenticated fixture.
+# Exercise a built provider against a disposable authenticated database.
 set -euo pipefail
 
 engine=${1:?expected cassandra or scylla}
@@ -8,9 +8,12 @@ binary=${3:?expected provider executable}
 [[ -x $binary ]]
 container=$(cat "$fixture/container")
 [[ $(docker inspect --format '{{index .Config.Labels "cql-provider-fixture"}}' "$container") == "$engine" ]]
+mode=certificate
+if [[ -f $fixture/auth-mode ]]; then mode=$(cat "$fixture/auth-mode"); fi
+case $mode in certificate|password|password-mtls) ;; *) echo "Unknown fixture authentication mode" >&2; exit 2 ;; esac
 auth=(--ssl --cqlshrc=/tmp/cql-provider-cqlshrc)
 case "$engine" in
-    cassandra) auth+=(-u certificate -p ignored); auth_keyspace=system_auth ;;
+    cassandra) if [[ $mode == certificate ]]; then auth+=(-u certificate -p ignored); fi; auth_keyspace=system_auth ;;
     scylla) auth_keyspace=system ;;
     *) exit 2 ;;
 esac
@@ -23,8 +26,25 @@ umask 077
 work=$(mktemp -d "$fixture/terraform.XXXXXXXX")
 export CHECKPOINT_DISABLE=1 TF_IN_AUTOMATION=1 TF_INPUT=0
 export TF_CLI_CONFIG_FILE="$work/terraform.rc" TF_DATA_DIR="$work/.terraform"
+assert_no_password_serialization() {
+    if [[ $mode == certificate ]]; then return; fi
+    python3 - "$fixture/auth/password" "$work" <<'PYTHON'
+import sys
+from pathlib import Path
+credential = Path(sys.argv[1]).read_bytes()
+for path in Path(sys.argv[2]).rglob("*"):
+    if path.is_file() and (path.suffix in (".tf", ".json", ".log") or ".tfstate" in path.name):
+        if credential in path.read_bytes():
+            raise SystemExit("Password material appeared in Terraform configuration, state or diagnostic output")
+PYTHON
+}
+
 tf() {
-    terraform -chdir="$work" "$@"
+    local result=0
+    terraform -chdir="$work" "$@" > "$work/terraform-output.log" 2>&1 || result=$?
+    assert_no_password_serialization || return 1
+    cat "$work/terraform-output.log"
+    return "$result"
 }
 
 cat > "$TF_CLI_CONFIG_FILE" <<EOF
@@ -63,6 +83,9 @@ cql "CREATE KEYSPACE $additive WITH replication = {'class':'SimpleStrategy','rep
 
 published=$(docker port "$container" 9142/tcp)
 export TF_VAR_host="localhost:${published##*:}" TF_VAR_tls="$fixture/tls" TF_VAR_auth="$auth_keyspace"
+export TF_VAR_provider_auth_mode=certificate TF_VAR_client_certificate=true TF_VAR_credentials_dir="$fixture/auth"
+if [[ $mode != certificate ]]; then TF_VAR_provider_auth_mode=password; fi
+if [[ $mode == password ]]; then TF_VAR_client_certificate=false; fi
 export TF_VAR_role="$role" TF_VAR_single="$additive" TF_VAR_collection="$collection"
 export TF_VAR_login=false TF_VAR_additive_enabled=true TF_VAR_bindings=true
 
@@ -75,6 +98,9 @@ terraform {
     }
   }
 }
+variable "provider_auth_mode" { type = string }
+variable "client_certificate" { type = bool }
+variable "credentials_dir" { type = string }
 variable "host" { type = string }
 variable "tls" { type = string }
 variable "auth" { type = string }
@@ -89,10 +115,15 @@ provider "scylladb" {
   host = var.host
   system_auth_keyspace = var.auth
   ca_cert_file = "${var.tls}/ca.crt"
-  auth_tls = {
+  auth_mode = var.provider_auth_mode
+  auth_password = var.provider_auth_mode == "password" ? {
+    username_file = "${var.credentials_dir}/username"
+    password_file = "${var.credentials_dir}/password"
+  } : null
+  auth_tls = var.client_certificate ? {
     cert_file = "${var.tls}/client.crt"
     key_file = "${var.tls}/client.key"
-  }
+  } : null
 }
 resource "scylladb_role" "reader" {
   role = var.role

@@ -37,7 +37,7 @@ func (c *Client) GetRole(ctx context.Context, name string) (Role, bool, error) {
 		return Role{}, false, nil
 	}
 	if err != nil {
-		return Role{}, false, err
+		return Role{}, false, c.queryError("read role", err)
 	}
 	slices.Sort(r.MemberOf)
 	return r, true, nil
@@ -48,7 +48,7 @@ func (c *Client) CreateRole(ctx context.Context, role Role) error {
 		return err
 	}
 	q := fmt.Sprintf("CREATE ROLE %s WITH LOGIN = %t AND SUPERUSER = %t", quoted(role.Name), role.Login, role.Superuser)
-	return c.session.Query(q).ExecContext(ctx)
+	return c.queryError("create role", c.session.Query(q).ExecContext(ctx))
 }
 
 func (c *Client) UpdateRole(ctx context.Context, role Role) error {
@@ -72,7 +72,7 @@ func (c *Client) UpdateRole(ctx context.Context, role Role) error {
 	if len(options) > 0 {
 		q := "ALTER ROLE " + quoted(role.Name) + " WITH " + strings.Join(options, " AND ")
 		if err := c.session.Query(q).ExecContext(ctx); err != nil {
-			return err
+			return c.queryError("update role", err)
 		}
 	}
 	return nil
@@ -98,5 +98,5 @@ func (c *Client) DeleteRole(ctx context.Context, name string) error {
 	if err := validName(name); err != nil {
 		return err
 	}
-	return c.session.Query("DROP ROLE IF EXISTS " + quoted(name)).ExecContext(ctx)
+	return c.queryError("drop role", c.session.Query("DROP ROLE IF EXISTS "+quoted(name)).ExecContext(ctx))
 }
