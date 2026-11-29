@@ -22,5 +22,3 @@ The live tests cover ScyllaDB 2026.1.15 and Apache Cassandra 5.0.9. For `ALL PER
 ## Build
 
 Use `mise install` to install the project tools, then `mise run build` to run the checks and regenerate the documentation. With Docker running, use `mise run test:live` to exercise mutual TLS, imports, drift repair and deletion on disposable instances of both databases.
-
-The provider implementation is licensed under [Apache-2.0](LICENSE). The TrogonStack project template carries its [MIT notice](licenses/template-MIT.txt).
