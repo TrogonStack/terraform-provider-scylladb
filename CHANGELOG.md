@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/TrogonStack/terraform-provider-scylladb/compare/v0.1.0...v0.2.0) (2026-11-29)
+
+
+### Features
+
+* support password authentication over verified TLS ([425d0d1](https://github.com/TrogonStack/terraform-provider-scylladb/commit/425d0d1dbb9a6727403609360da35fc09d002c8e))
+
 ## 0.1.0 (2026-11-29)
 
 
