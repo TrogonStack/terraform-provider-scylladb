@@ -1,0 +1,137 @@
+package provider
+
+import (
+	"context"
+	"slices"
+
+	"github.com/TrogonStack/terraform-provider-scylladb/internal/cql"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+type roleResource struct{ accessResource }
+
+type roleState struct {
+	ID          types.String `tfsdk:"id"`
+	Role        types.String `tfsdk:"role"`
+	CanLogin    types.Bool   `tfsdk:"can_login"`
+	IsSuperuser types.Bool   `tfsdk:"is_superuser"`
+	MemberOf    types.List   `tfsdk:"member_of"`
+}
+
+func NewRoleResource() resource.Resource { return &roleResource{} }
+
+func (*roleResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_role"
+}
+
+func (*roleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Manages a database role and its login and superuser flags. Reports the direct memberships recorded by the database.",
+		Attributes: map[string]schema.Attribute{
+			"id":           idAttribute("Name of the database role."),
+			"role":         identityAttribute("Name of the role to manage.", true),
+			"can_login":    schema.BoolAttribute{Description: "Whether the role can authenticate to the database.", Optional: true, Computed: true, Default: booldefault.StaticBool(false)},
+			"is_superuser": schema.BoolAttribute{Description: "Whether the role has superuser privileges.", Optional: true, Computed: true, Default: booldefault.StaticBool(false)},
+			"member_of":    schema.ListAttribute{Description: "Names of roles granted directly to this role.", Computed: true, ElementType: types.StringType},
+		},
+	}
+}
+
+func (r *roleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID == "" {
+		resp.Diagnostics.AddError("Invalid role import ID", "Supply the name of the role.")
+		return
+	}
+	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+func (r *roleResource) refresh(ctx context.Context, name string, state *tfsdk.State, diagnostics *diag.Diagnostics, afterWrite bool) {
+	role, found, err := r.client.GetRole(ctx, name)
+	if err != nil {
+		diagnostics.AddError("Cannot read ScyllaDB role", err.Error())
+		return
+	}
+	if !found {
+		if afterWrite {
+			diagnostics.AddError("Cannot confirm ScyllaDB role", "The role could not be read after the database accepted the write.")
+			return
+		}
+		state.RemoveResource(ctx)
+		return
+	}
+	members := append([]string{}, role.MemberOf...)
+	slices.Sort(members)
+	membership, d := types.ListValueFrom(ctx, types.StringType, members)
+	diagnostics.Append(d...)
+	if diagnostics.HasError() {
+		return
+	}
+	diagnostics.Append(state.Set(ctx, &roleState{
+		ID: types.StringValue(role.Name), Role: types.StringValue(role.Name),
+		CanLogin: types.BoolValue(role.Login), IsSuperuser: types.BoolValue(role.Superuser), MemberOf: membership,
+	})...)
+}
+
+func (r *roleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var data roleState
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	r.refresh(ctx, data.name(), &resp.State, &resp.Diagnostics, false)
+}
+
+func (m roleState) name() string {
+	if name := m.ID.ValueString(); name != "" {
+		return name
+	}
+	return m.Role.ValueString()
+}
+
+func (r *roleResource) apply(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, diagnostics *diag.Diagnostics, write func(context.Context, cql.Role) error) {
+	var data roleState
+	diagnostics.Append(plan.Get(ctx, &data)...)
+	if diagnostics.HasError() {
+		return
+	}
+	role := cql.Role{Name: data.Role.ValueString(), Login: data.CanLogin.ValueBool(), Superuser: data.IsSuperuser.ValueBool()}
+	if err := write(ctx, role); err != nil {
+		diagnostics.AddError("Cannot write ScyllaDB role", err.Error())
+		return
+	}
+	// Retain the role identity if a successful CREATE is followed by a failed observation.
+	data.ID = types.StringValue(role.Name)
+	if data.MemberOf.IsUnknown() {
+		data.MemberOf = types.ListNull(types.StringType)
+	}
+	diagnostics.Append(state.Set(ctx, &data)...)
+	if diagnostics.HasError() {
+		return
+	}
+	r.refresh(ctx, role.Name, state, diagnostics, true)
+}
+
+func (r *roleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	r.apply(ctx, req.Plan, &resp.State, &resp.Diagnostics, r.client.CreateRole)
+}
+
+func (r *roleResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	r.apply(ctx, req.Plan, &resp.State, &resp.Diagnostics, r.client.UpdateRole)
+}
+
+func (r *roleResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var data roleState
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := r.client.DeleteRole(ctx, data.name()); err != nil {
+		resp.Diagnostics.AddError("Cannot drop ScyllaDB role", err.Error())
+	}
+}

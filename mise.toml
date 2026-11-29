@@ -1,0 +1,40 @@
+[tools]
+go = "1.26"
+terraform = "1.5.7"
+golangci-lint = "2.12"
+goreleaser = "2"
+"go:github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs" = "0.25"
+
+[tasks.build]
+description = "Full CI pipeline"
+run = ["go mod tidy", "mise run lint", "mise run test", "mise run docs", "git diff --exit-code"]
+
+[tasks.download]
+description = "download Go dependencies"
+run = "go mod download"
+
+[tasks.lint]
+description = "lint Go code"
+run = "golangci-lint run ./..."
+
+[tasks.test]
+description = "run unit tests"
+run = "go test -count=1 -cover ./..."
+env = { TF_ACC = "1" }
+
+[tasks."test:live"]
+description = "exercise Terraform against disposable mTLS databases"
+run = "test/integration/run.sh"
+env = { TF_ACC = "1" }
+
+[tasks.tidy]
+description = "tidy Go modules"
+run = "go mod tidy -v"
+
+[tasks.docs]
+description = "generate provider documentation for the registry"
+run = "tfplugindocs generate --provider-name scylladb"
+
+[tasks.release]
+description = "build and publish release artifacts for the current tag"
+run = "goreleaser release --clean"
