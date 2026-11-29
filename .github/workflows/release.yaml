@@ -24,21 +24,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Release Please dependencies
-        env:
-          RELEASE_PLEASE_ACTION: 45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-          RELEASE_POLICY: fa5c7e1fb4020228d00ebf5f4b3b8e1da4dffb62 # release-please@v0.2.0
-        run: |
-          mkdir -p "$RUNNER_TEMP/release-please/policy"
-          cd "$RUNNER_TEMP/release-please"
-          for file in package.json package-lock.json; do
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/googleapis/release-please-action/$RELEASE_PLEASE_ACTION/$file" -o "$file"
-          done
-          for file in core.mjs index.mjs; do
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/TrogonStack/github-actions/$RELEASE_POLICY/actions/release-please/lib/$file" -o "policy/$file"
-          done
-          npm ci --ignore-scripts --omit=dev --no-audit --no-fund
-
       - name: Google Cloud auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
@@ -64,10 +49,9 @@ jobs:
 
       - name: Create release pull request or release
         id: release
-        env:
-          GH_TOKEN: ${{ steps.releaser.outputs.token }}
-          RELEASER_APP_SLUG: ${{ steps.releaser.outputs.app-slug }}
-        run: node .github/scripts/release.mjs
+        uses: TrogonStack/github-actions/actions/release-please@fa5c7e1fb4020228d00ebf5f4b3b8e1da4dffb62 # release-please@v0.2.0
+        with:
+          token: ${{ steps.releaser.outputs.token }}
 
   goreleaser:
     needs: release-please
