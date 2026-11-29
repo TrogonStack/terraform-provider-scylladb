@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ func TestLive_CQL(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	cfg := Config{Host: host, CAFile: os.Getenv("SCYLLADB_CQL_TEST_CA"), CertFile: os.Getenv("SCYLLADB_CQL_TEST_CERT"), KeyFile: os.Getenv("SCYLLADB_CQL_TEST_KEY"), SystemAuthKeyspace: os.Getenv("SCYLLADB_CQL_TEST_AUTH_KEYSPACE")}
+	cfg := liveConfiguration()
 	client, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +100,37 @@ func TestLive_CQL(t *testing.T) {
 	if !exists || !got.Login || got.Superuser || !slices.Equal(got.MemberOf, []string{parent}) {
 		t.Fatalf("role observation: %+v %v", got, exists)
 	}
+	t.Run("role updates preserve externally owned passwords", func(t *testing.T) {
+		login := liveConfiguration()
+		if login.AuthMode != AuthenticationPassword {
+			t.Skip("requires a password-authenticated fixture")
+		}
+		credential := make([]byte, 24)
+		if _, err := rand.Read(credential); err != nil {
+			t.Fatal(err)
+		}
+		password := hex.EncodeToString(credential)
+		if err := client.session.Query("ALTER ROLE " + quoted(role) + " WITH PASSWORD = '" + password + "'").ExecContext(ctx); err != nil {
+			t.Fatal("could not provision an externally owned test role credential")
+		}
+		if err := client.UpdateRole(ctx, Role{Name: role, Login: true, Superuser: false}); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		login.UsernameFile, login.PasswordFile = filepath.Join(dir, "username"), filepath.Join(dir, "password")
+		if err := os.WriteFile(login.UsernameFile, []byte(role), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(login.PasswordFile, []byte(password), 0600); err != nil {
+			t.Fatal(err)
+		}
+		verified, err := Open(ctx, login)
+		if err != nil {
+			t.Fatal("role flag reconciliation changed its externally owned password")
+		}
+		verified.Close()
+	})
+
 	for _, target := range []Target{{Kind: AllKeyspaces}, ks, table} {
 		grant := Grant{role, target, AllPermissions}
 		must(client.Grant(ctx, grant))
@@ -161,5 +193,83 @@ func TestLive_CQL(t *testing.T) {
 	must(err)
 	if len(perms) > 0 {
 		t.Fatalf("removed binding still has %v", perms)
+	}
+}
+
+func liveConfiguration() Config {
+	return Config{Host: os.Getenv("SCYLLADB_CQL_TEST_HOST"), CAFile: os.Getenv("SCYLLADB_CQL_TEST_CA"),
+		CertFile: os.Getenv("SCYLLADB_CQL_TEST_CERT"), KeyFile: os.Getenv("SCYLLADB_CQL_TEST_KEY"),
+		SystemAuthKeyspace: os.Getenv("SCYLLADB_CQL_TEST_AUTH_KEYSPACE"), AuthMode: AuthenticationMode(os.Getenv("SCYLLADB_CQL_TEST_AUTH_MODE")),
+		UsernameFile: os.Getenv("SCYLLADB_CQL_TEST_USERNAME_FILE"), PasswordFile: os.Getenv("SCYLLADB_CQL_TEST_PASSWORD_FILE")}
+}
+
+func TestLive_CertificateEndpointDoesNotAcceptPasswordMode(t *testing.T) {
+	cfg := liveConfiguration()
+	if cfg.Host == "" || (cfg.AuthMode != "" && cfg.AuthMode != AuthenticationCertificate) {
+		t.Skip("requires a disposable certificate-authenticated fixture")
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"username", "password"} {
+		value := make([]byte, 24)
+		if _, err := rand.Read(value); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(hex.EncodeToString(value)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg.AuthMode = AuthenticationPassword
+	cfg.UsernameFile, cfg.PasswordFile = filepath.Join(dir, "username"), filepath.Join(dir, "password")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	client, err := Open(ctx, cfg)
+	if client != nil {
+		client.Close()
+	}
+	if err == nil {
+		t.Fatal("password mode accepted an endpoint without negotiating password authentication")
+	}
+}
+
+func TestLive_PasswordAuthenticationFailsClosed(t *testing.T) {
+	cfg := liveConfiguration()
+	if cfg.Host == "" || cfg.AuthMode != AuthenticationPassword {
+		t.Skip("requires a password-authenticated fixture")
+	}
+	for _, name := range []string{"username", "password"} {
+		t.Run("incorrect "+name, func(t *testing.T) {
+			bad := cfg
+			value := make([]byte, 24)
+			if _, err := rand.Read(value); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(t.TempDir(), name)
+			if err := os.WriteFile(file, []byte(hex.EncodeToString(value)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if name == "username" {
+				bad.UsernameFile = file
+			} else {
+				bad.PasswordFile = file
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			client, err := Open(ctx, bad)
+			if client != nil {
+				client.Close()
+			}
+			if err == nil {
+				t.Fatal("invalid password credentials were accepted")
+			}
+			for _, path := range []string{bad.UsernameFile, bad.PasswordFile} {
+				contents, readErr := os.ReadFile(path)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if strings.Contains(err.Error(), string(contents)) {
+					t.Fatal("authentication error exposed credential material")
+				}
+			}
+		})
 	}
 }

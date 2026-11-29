@@ -1,4 +1,5 @@
 provider "scylladb" {
+  auth_mode    = "certificate"
   host         = "db.example.org:9142"
   ca_cert_file = var.ca_file
   auth_tls = {

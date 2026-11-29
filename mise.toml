@@ -19,11 +19,11 @@ run = "golangci-lint run ./..."
 
 [tasks.test]
 description = "run unit tests"
-run = "go test -count=1 -cover ./..."
+run = ["go test -count=1 -cover ./...", "python3 -B -m unittest discover -s test/integration -p 'test_*.py'"]
 env = { TF_ACC = "1" }
 
 [tasks."test:live"]
-description = "exercise Terraform against disposable mTLS databases"
+description = "exercise Terraform against disposable certificate and password authenticated databases"
 run = "test/integration/run.sh"
 env = { TF_ACC = "1" }
 
