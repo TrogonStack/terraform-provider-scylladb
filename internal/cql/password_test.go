@@ -470,7 +470,7 @@ func assertNoCredentialMaterial(t *testing.T, text string, token []byte) {
 	}
 }
 
-func TestCertificateQueryErrorsRetainServerDetails(t *testing.T) {
+func TestCertificateQueryErrorsRedactServerDetails(t *testing.T) {
 	const marker = "non-secret-certificate-request-marker"
 	var failQueries atomic.Bool
 	var skipped, validQueries, invalidQueries atomic.Int32
@@ -492,7 +492,67 @@ func TestCertificateQueryErrorsRetainServerDetails(t *testing.T) {
 	}
 	defer client.Close()
 	failQueries.Store(true)
-	if err := client.CreateRole(ctx, Role{Name: "fixture"}); err == nil || !strings.Contains(err.Error(), marker) {
-		t.Fatal("certificate request error behavior changed")
+	for _, operation := range []func() error{
+		func() error { return client.CreateRole(ctx, Role{Name: "fixture"}) },
+		func() error { _, _, err := client.GetRole(ctx, "fixture"); return err },
+		func() error { _, err := client.GetBindings(ctx, Target{Kind: AllKeyspaces}); return err },
+	} {
+		err := operation()
+		if err == nil || strings.Contains(err.Error(), marker) || errors.Unwrap(err) != nil {
+			t.Fatal("certificate query diagnostic exposed opaque server text or cause")
+		}
+		if !strings.Contains(err.Error(), "0x2100") || !strings.Contains(err.Error(), "database denied authorization") {
+			t.Fatal("certificate query diagnostic lost its safe category or CQL code")
+		}
+	}
+}
+
+func TestCertificateConnectionErrorsRedactServerDetails(t *testing.T) {
+	const marker = "untrusted-startup-diagnostic-marker"
+	cfg, _, _ := passwordEndpoint(t, true, func(connection net.Conn) {
+		defer func() { _ = connection.Close() }()
+		_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
+		for {
+			var header [9]byte
+			if _, err := io.ReadFull(connection, header[:]); err != nil {
+				return
+			}
+			size := binary.BigEndian.Uint32(header[5:])
+			if size > 1<<20 {
+				return
+			}
+			if _, err := io.CopyN(io.Discard, connection, int64(size)); err != nil {
+				return
+			}
+			var response []byte
+			switch header[4] {
+			case 5:
+				header[4] = 6
+				response = append([]byte{0, 1}, cqlString("CQL_VERSION")...)
+				response = append(response, 0, 1)
+				response = append(response, cqlString("3.0.0")...)
+			case 1:
+				header[4] = 0
+				response = append([]byte{0, 0, 1, 0}, cqlString(marker)...)
+			default:
+				return
+			}
+			header[0], header[1] = 0x84, 0
+			binary.BigEndian.PutUint32(header[5:], uint32(len(response)))
+			if _, err := connection.Write(append(header[:], response...)); err != nil {
+				return
+			}
+		}
+	})
+	cfg.AuthMode = AuthenticationCertificate
+	cfg.UsernameFile, cfg.PasswordFile = "", ""
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := Open(ctx, cfg)
+	if client != nil {
+		client.Close()
+	}
+	if err == nil || strings.Contains(err.Error(), marker) || errors.Unwrap(err) != nil {
+		t.Fatal("certificate connection error exposed opaque startup details")
 	}
 }

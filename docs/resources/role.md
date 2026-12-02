@@ -3,12 +3,12 @@
 page_title: "scylladb_role Resource - scylladb"
 subcategory: ""
 description: |-
-  Manages a database role and its login and superuser flags. Reports the direct memberships recorded by the database.
+  Manages a database role, its login and superuser flags, and an optional password. Reports the direct memberships recorded by the database.
 ---
 
 # scylladb_role (Resource)
 
-Manages a database role and its login and superuser flags. Reports the direct memberships recorded by the database.
+Manages a database role, its login and superuser flags, and an optional password. Reports the direct memberships recorded by the database.
 
 ## Example Usage
 
@@ -31,6 +31,7 @@ resource "scylladb_role" "reader" {
 
 - `can_login` (Boolean) Whether the role can authenticate to the database.
 - `is_superuser` (Boolean) Whether the role has superuser privileges.
+- `password` (String, Sensitive) Password to set when creating the role or when this configured value changes. Omit to leave the database password unmanaged. The value is retained in Terraform state and cannot be read back from the database; out-of-band password changes are not detected.
 
 ### Read-Only
 

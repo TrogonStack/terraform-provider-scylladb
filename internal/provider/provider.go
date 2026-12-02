@@ -27,14 +27,15 @@ func (p *databaseProvider) Metadata(_ context.Context, _ provider.MetadataReques
 
 func (*databaseProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manage CQL roles and direct permissions on Apache Cassandra and ScyllaDB using certificate or password authentication over verified TLS.",
+		MarkdownDescription: "Manage keyspaces, CQL roles, role passwords and direct permissions on Apache Cassandra and ScyllaDB using certificate or password authentication over verified TLS.",
 		Attributes: map[string]schema.Attribute{
 			"host":         schema.StringAttribute{Required: true, MarkdownDescription: "CQL contact point with its TLS port. The server certificate must cover this hostname or IP address."},
 			"ca_cert_file": schema.StringAttribute{Required: true, MarkdownDescription: "Path to the PEM trust bundle for the database server."},
 			"auth_mode":    schema.StringAttribute{Optional: true, MarkdownDescription: "CQL authentication mode: `certificate` (default) or `password`. TLS and server verification are always required."},
 			"auth_password": schema.SingleNestedAttribute{Optional: true, Sensitive: true, MarkdownDescription: "File-backed login credentials. Required only for password authentication.", Attributes: map[string]schema.Attribute{
-				"username_file": schema.StringAttribute{Required: true, MarkdownDescription: "Path to the UTF-8 username file. Contents are used unchanged."},
-				"password_file": schema.StringAttribute{Required: true, MarkdownDescription: "Path to the private UTF-8 password file. Contents are used unchanged."},
+				"username_file":          schema.StringAttribute{Required: true, MarkdownDescription: "Path to the UTF-8 username file. Contents are used unchanged."},
+				"password_file":          schema.StringAttribute{Required: true, MarkdownDescription: "Path to the private UTF-8 password file. Contents are used unchanged."},
+				"rotation_password_file": schema.StringAttribute{Optional: true, MarkdownDescription: "Explicit recovery credential for interrupted password rotation. Retried once for the same username only after the verified TLS endpoint negotiates password authentication and rejects the current credentials. Network, TLS and authentication-mode failures never use it. Keep separate from password_file."},
 			}},
 			"auth_tls": schema.SingleNestedAttribute{Optional: true, MarkdownDescription: "TLS client certificate and private key. Required for certificate authentication; optional for password authentication when the server also requires mutual TLS.", Attributes: map[string]schema.Attribute{
 				"cert_file": schema.StringAttribute{Required: true, MarkdownDescription: "Path to the PEM client certificate chain."},
@@ -60,8 +61,9 @@ type certificateModel struct {
 }
 
 type passwordModel struct {
-	Username types.String `tfsdk:"username_file"`
-	Password types.String `tfsdk:"password_file"`
+	Username         types.String `tfsdk:"username_file"`
+	Password         types.String `tfsdk:"password_file"`
+	RotationPassword types.String `tfsdk:"rotation_password_file"`
 }
 
 var _ provider.ProviderWithValidateConfig = (*databaseProvider)(nil)
@@ -171,6 +173,12 @@ func authenticationConfig(ctx context.Context, connection connectionModel, requi
 		if checkPath(login.Password, path.Root("auth_password").AtName("password_file")) {
 			cfg.PasswordFile = login.Password.ValueString()
 		}
+		if !login.RotationPassword.IsNull() && checkPath(login.RotationPassword, path.Root("auth_password").AtName("rotation_password_file")) {
+			cfg.RotationPasswordFile = login.RotationPassword.ValueString()
+			if !login.Password.IsUnknown() && cfg.RotationPasswordFile == login.Password.ValueString() {
+				diagnostics.AddAttributeError(path.Root("auth_password").AtName("rotation_password_file"), "Conflicting credential files", "The current and rotation credentials must use separate files.")
+			}
+		}
 	}
 	return cfg, diagnostics
 }
@@ -178,5 +186,5 @@ func authenticationConfig(ctx context.Context, connection connectionModel, requi
 func (*databaseProvider) DataSources(context.Context) []func() datasource.DataSource { return nil }
 
 func (*databaseProvider) Resources(context.Context) []func() resource.Resource {
-	return []func() resource.Resource{NewRoleResource, NewGrantResource, NewKeyspaceGrantsResource, NewTableGrantsResource}
+	return []func() resource.Resource{NewRoleResource, NewKeyspaceResource, NewGrantResource, NewKeyspaceGrantsResource, NewTableGrantsResource}
 }

@@ -115,10 +115,7 @@ func (c *Client) GetBindings(ctx context.Context, t Target) (map[string][]string
 	for _, role := range roles {
 		perms, err := c.ListGrants(ctx, role, t)
 		if err != nil {
-			if c.passwordMode {
-				return nil, err
-			}
-			return nil, fmt.Errorf("read permissions for role %q: %w", role, err)
+			return nil, err
 		}
 		if len(perms) > 0 {
 			bindings[role] = perms
@@ -157,10 +154,7 @@ func (c *Client) ReconcileBindings(ctx context.Context, t Target, bindings map[s
 	}
 	for _, g := range removals {
 		if err := c.changePermission(ctx, g, false); err != nil {
-			if c.passwordMode {
-				return err
-			}
-			return fmt.Errorf("revoke %s from %q: %w", g.Privilege, g.Role, err)
+			return err
 		}
 	}
 	return nil

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -97,12 +98,30 @@ func TestRoleDiagnosticsExcludeServerTextAfterPasswordAuthentication(t *testing.
 	}
 }
 
-func credentialDiagnosticEndpoint(t *testing.T) (cql.Config, []byte, *atomic.Int32, *atomic.Int32) {
+func credentialDiagnosticEndpoint(t *testing.T, modes ...cql.AuthenticationMode) (cql.Config, []byte, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	return credentialDiagnosticFixture(t, nil, modes...)
+}
+
+type credentialReadFailure struct {
+	password string
+	writes   atomic.Int32
+}
+
+func credentialDiagnosticFixture(t *testing.T, readFailure *credentialReadFailure, modes ...cql.AuthenticationMode) (cql.Config, []byte, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	certificate := httptest.NewTLSServer(nil)
 	identity, ca := certificate.TLS.Certificates[0], certificate.Certificate()
 	certificate.Close()
-	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{identity}})
+	mode := cql.AuthenticationPassword
+	if len(modes) > 0 {
+		mode = modes[0]
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{identity}}
+	if mode == cql.AuthenticationCertificate {
+		tlsConfig.ClientAuth = tls.RequireAnyClientCert
+	}
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", tlsConfig)
 	if err != nil {
 		t.Fatal("could not create the test TLS endpoint")
 	}
@@ -133,13 +152,24 @@ func credentialDiagnosticEndpoint(t *testing.T) (cql.Config, []byte, *atomic.Int
 			if err != nil {
 				return
 			}
-			go serveCredentialDiagnostic(connection, token, authentications, failures)
+			go serveCredentialDiagnostic(connection, token, authentications, failures, mode, readFailure)
 		}
 	}()
-	return cql.Config{Host: listener.Addr().String(), AuthMode: cql.AuthenticationPassword, CAFile: write("ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})), UsernameFile: write("username", username), PasswordFile: write("password", password)}, token, authentications, failures
+	cfg := cql.Config{Host: listener.Addr().String(), AuthMode: mode, CAFile: write("ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))}
+	if mode == cql.AuthenticationCertificate {
+		key, err := x509.MarshalPKCS8PrivateKey(identity.PrivateKey)
+		if err != nil {
+			t.Fatal("could not marshal fixture TLS identity")
+		}
+		cfg.CertFile = write("client.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
+		cfg.KeyFile = write("client.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+	} else {
+		cfg.UsernameFile, cfg.PasswordFile = write("username", username), write("password", password)
+	}
+	return cfg, token, authentications, failures
 }
 
-func serveCredentialDiagnostic(connection net.Conn, expected []byte, authentications, failures *atomic.Int32) {
+func serveCredentialDiagnostic(connection net.Conn, expected []byte, authentications, failures *atomic.Int32, mode cql.AuthenticationMode, readFailure *credentialReadFailure) {
 	defer func() { _ = connection.Close() }()
 	_ = connection.SetDeadline(time.Now().Add(10 * time.Second))
 	authenticated := false
@@ -166,8 +196,14 @@ func serveCredentialDiagnostic(connection net.Conn, expected []byte, authenticat
 			response = append(response, 0, 1)
 			response = append(response, diagnosticCQLString("3.0.0")...)
 		case 1:
-			opcode = 3
-			response = diagnosticCQLString("org.apache.cassandra.auth.PasswordAuthenticator")
+			if mode == cql.AuthenticationCertificate {
+				authenticated = true
+				authentications.Add(1)
+				opcode = 2
+			} else {
+				opcode = 3
+				response = diagnosticCQLString("org.apache.cassandra.auth.PasswordAuthenticator")
+			}
 		case 15:
 			if len(request) < 4 || !bytes.Equal(request[4:], expected) {
 				return
@@ -185,11 +221,25 @@ func serveCredentialDiagnostic(connection net.Conn, expected []byte, authenticat
 				return
 			}
 			query := string(request[4 : 4+length])
-			if strings.HasPrefix(query, "CREATE ROLE ") || strings.HasPrefix(query, "DROP ROLE ") || strings.Contains(query, ".roles WHERE role") {
+			roleWrite := strings.HasPrefix(query, "CREATE ROLE ") || strings.HasPrefix(query, "ALTER ROLE ")
+			switch {
+			case readFailure != nil && roleWrite:
+				readFailure.writes.Add(1)
+				opcode = 8
+				response = []byte{0, 0, 0, 1}
+			case roleWrite || strings.HasPrefix(query, "DROP ROLE ") || strings.Contains(query, ".roles WHERE role"):
 				failures.Add(1)
 				response = []byte{0, 0, 0x22, 0}
-				response = append(response, diagnosticCQLString(diagnosticFailureMarker+" "+strconv.Quote(diagnosticFailureMarker)+" "+base64.StdEncoding.EncodeToString([]byte(diagnosticFailureMarker)))...)
-			} else {
+				message := diagnosticFailureMarker + " " + strconv.Quote(diagnosticFailureMarker) + " " + base64.StdEncoding.EncodeToString([]byte(diagnosticFailureMarker))
+				if index := strings.Index(query, "PASSWORD = '"); index >= 0 {
+					password := strings.ReplaceAll(strings.TrimSuffix(query[index+len("PASSWORD = '"):], "'"), "''", "'")
+					message += " " + password + " " + strconv.Quote(password) + " " + base64.StdEncoding.EncodeToString([]byte(password))
+				}
+				if readFailure != nil {
+					message += " " + readFailure.password + " " + strconv.Quote(readFailure.password) + " " + base64.StdEncoding.EncodeToString([]byte(readFailure.password))
+				}
+				response = append(response, diagnosticCQLString(message)...)
+			default:
 				opcode = 8
 				response = diagnosticHostRow()
 			}
@@ -230,4 +280,94 @@ func diagnosticHostRow() []byte {
 		response = append(response, value...)
 	}
 	return response
+}
+
+func TestManagedRolePasswordDiagnosticsAreProtectedInEveryAuthenticationMode(t *testing.T) {
+	for _, mode := range []cql.AuthenticationMode{cql.AuthenticationCertificate, cql.AuthenticationPassword} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg, _, authentications, failures := credentialDiagnosticEndpoint(t, mode)
+			client, err := cql.Open(t.Context(), cfg)
+			if err != nil {
+				t.Fatal("fixture did not establish the selected authentication mode")
+			}
+			defer client.Close()
+			password := "managed'fixture-value"
+			r := NewRoleResource().(*roleResource)
+			r.client = client
+			state := emptyResourceState(t, r)
+			plan := tfsdk.Plan{Schema: state.Schema}
+			model := roleState{Role: types.StringValue("fixture_role"), CanLogin: types.BoolValue(true), IsSuperuser: types.BoolValue(false), MemberOf: types.ListUnknown(types.StringType), Password: types.StringValue(password)}
+			requireDiags(t, plan.Set(t.Context(), model))
+			response := resource.CreateResponse{State: state}
+			r.Create(t.Context(), resource.CreateRequest{Plan: plan}, &response)
+			if !response.Diagnostics.HasError() || authentications.Load() == 0 || failures.Load() == 0 {
+				t.Fatal("fixture did not reject a role-password statement after authentication")
+			}
+			for _, diagnostic := range response.Diagnostics {
+				for _, value := range []string{password, strconv.Quote(password), base64.StdEncoding.EncodeToString([]byte(password)), diagnosticFailureMarker, "CREATE ROLE"} {
+					if strings.Contains(diagnostic.Summary()+diagnostic.Detail(), value) {
+						t.Fatal("Terraform diagnostic exposed a managed password or opaque server text")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestManagedRolePasswordReadFailuresAreProtectedInEveryAuthenticationMode(t *testing.T) {
+	for _, mode := range []cql.AuthenticationMode{cql.AuthenticationCertificate, cql.AuthenticationPassword} {
+		for _, scenario := range []string{"post-create refresh", "update pre-read", "existing role read"} {
+			t.Run(string(mode)+"/"+scenario, func(t *testing.T) {
+				password := "managed'read-failure-fixture"
+				failure := &credentialReadFailure{password: password}
+				cfg, _, authentications, failures := credentialDiagnosticFixture(t, failure, mode)
+				client, err := cql.Open(t.Context(), cfg)
+				if err != nil {
+					t.Fatal("fixture did not establish the selected authentication mode")
+				}
+				defer client.Close()
+				r := NewRoleResource().(*roleResource)
+				r.client = client
+				state := emptyResourceState(t, r)
+				model := roleState{ID: types.StringValue("fixture_role"), Role: types.StringValue("fixture_role"), CanLogin: types.BoolValue(true), IsSuperuser: types.BoolValue(false), MemberOf: types.ListNull(types.StringType), Password: types.StringValue("previous-fixture-value")}
+				requireDiags(t, state.Set(t.Context(), model))
+				plan := tfsdk.Plan{Schema: state.Schema}
+				model.Password = types.StringValue(password)
+				requireDiags(t, plan.Set(t.Context(), model))
+				var diagnostics diag.Diagnostics
+				switch scenario {
+				case "post-create refresh":
+					response := resource.CreateResponse{State: state}
+					initializePrivate(&response)
+					r.Create(t.Context(), resource.CreateRequest{Plan: plan}, &response)
+					diagnostics = response.Diagnostics
+					if failure.writes.Load() != 1 {
+						t.Fatal("fixture did not accept the password write before failing refresh")
+					}
+				case "update pre-read":
+					response := resource.UpdateResponse{State: state}
+					initializePrivate(&response)
+					r.Update(t.Context(), resource.UpdateRequest{State: state, Plan: plan}, &response)
+					diagnostics = response.Diagnostics
+					if failure.writes.Load() != 0 {
+						t.Fatal("fixture did not fail the pre-update read")
+					}
+				case "existing role read":
+					response := resource.ReadResponse{State: state}
+					r.Read(t.Context(), resource.ReadRequest{State: state}, &response)
+					diagnostics = response.Diagnostics
+				}
+				if !diagnostics.HasError() || authentications.Load() == 0 || failures.Load() == 0 {
+					t.Fatal("fixture did not inject an authenticated role-read failure")
+				}
+				for _, diagnostic := range diagnostics {
+					for _, value := range []string{password, strconv.Quote(password), base64.StdEncoding.EncodeToString([]byte(password)), diagnosticFailureMarker} {
+						if strings.Contains(diagnostic.Summary()+diagnostic.Detail(), value) {
+							t.Fatal("role-read diagnostic exposed managed password material or opaque server text")
+						}
+					}
+				}
+			})
+		}
+	}
 }
