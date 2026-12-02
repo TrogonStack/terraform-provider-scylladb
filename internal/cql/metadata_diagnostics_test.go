@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestPasswordMetadataFailuresDoNotExposeServerValues(t *testing.T) {
+func TestMetadataFailuresDoNotExposeServerValues(t *testing.T) {
 	const marker = "untrusted_metadata_marker"
 	for _, mode := range []AuthenticationMode{AuthenticationPassword, AuthenticationCertificate} {
 		for _, scenario := range []string{"version", "role read", "removal", "invalid privilege"} {
@@ -39,8 +39,8 @@ func TestPasswordMetadataFailuresDoNotExposeServerValues(t *testing.T) {
 				if err == nil {
 					t.Fatal("metadata fixture did not fail the requested operation")
 				}
-				if strings.Contains(err.Error(), marker) != (mode == AuthenticationCertificate) {
-					t.Fatal("remote metadata diagnostic did not respect authentication-mode privacy")
+				if strings.Contains(err.Error(), marker) {
+					t.Fatal("remote metadata diagnostic exposed a server-derived value")
 				}
 				const desired = "invalid_desired_privilege"
 				err = client.ReconcileBindings(t.Context(), Target{Kind: AllKeyspaces}, map[string][]string{"fixture": {desired}})

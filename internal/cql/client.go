@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -27,17 +28,54 @@ const (
 
 type Config struct {
 	AuthMode                                            AuthenticationMode
-	UsernameFile, PasswordFile                          string
+	UsernameFile, PasswordFile, RotationPasswordFile    string
 	Host, CAFile, CertFile, KeyFile, SystemAuthKeyspace string
 }
 
 type Client struct {
-	session      *gocql.Session
-	authKeyspace string
-	passwordMode bool
+	session           *gocql.Session
+	authKeyspace      string
+	connection        Config
+	authenticatedRole string
+	passwordAuth      *livePasswordAuthenticator
+}
+
+type sessionOptions struct {
+	rejected *atomic.Bool
+	identity *string
+	password *string
 }
 
 func Open(ctx context.Context, cfg Config) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cfg.RotationPasswordFile == "" {
+		return open(ctx, cfg, sessionOptions{})
+	}
+	if cfg.AuthMode != AuthenticationPassword {
+		return nil, errors.New("rotation_password_file requires explicit password authentication")
+	}
+	if cfg.RotationPasswordFile == cfg.PasswordFile {
+		return nil, errors.New("rotation_password_file must differ from password_file")
+	}
+	var rejected atomic.Bool
+	var identity string
+	client, err := open(ctx, cfg, sessionOptions{rejected: &rejected, identity: &identity})
+	if err == nil || !rejected.Load() || ctx.Err() != nil {
+		return client, err
+	}
+	rotation := cfg
+	rotation.PasswordFile = cfg.RotationPasswordFile
+	rotation.RotationPasswordFile = ""
+	client, err = open(ctx, rotation, sessionOptions{identity: &identity})
+	if client != nil {
+		client.connection = cfg
+	}
+	return client, err
+}
+
+func open(ctx context.Context, cfg Config, options sessionOptions) (*Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -66,16 +104,33 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, errors.New("certificate authentication requires a TLS client certificate and private key")
 	}
 	var authenticator gocql.Authenticator = certificateAuthenticator{}
+	var authenticatedRole string
+	var passwordAuth *livePasswordAuthenticator
 	if mode == AuthenticationPassword {
-		username, err := readCredential(cfg.UsernameFile, "username_file")
-		if err != nil {
-			return nil, err
+		var username string
+		if options.identity != nil && *options.identity != "" {
+			username = *options.identity
+		} else {
+			username, err = readCredential(cfg.UsernameFile, "username_file")
+			if err != nil {
+				return nil, err
+			}
+			if options.identity != nil {
+				*options.identity = username
+			}
 		}
-		password, err := readCredential(cfg.PasswordFile, "password_file")
-		if err != nil {
-			return nil, err
+		var password string
+		if options.password != nil {
+			password = *options.password
+		} else {
+			password, err = readCredential(cfg.PasswordFile, "password_file")
+			if err != nil {
+				return nil, err
+			}
 		}
-		authenticator = passwordAuthenticator{username: username, password: password}
+		passwordAuth = newLivePasswordAuthenticator(username, password)
+		authenticator = passwordAuth
+		authenticatedRole = username
 	}
 	var cert tls.Certificate
 	if cfg.CertFile != "" {
@@ -103,7 +158,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	cluster.Authenticator = authenticator
 	cluster.Logger = gocql.NewLogger(gocql.LogLevelNone)
 	cluster.HostDialer = verifiedTLSDialer{
-		serverName: host, roots: roots, cert: cert, timeout: cluster.ConnectTimeout, requirePassword: mode == AuthenticationPassword,
+		serverName: host, roots: roots, cert: cert, timeout: cluster.ConnectTimeout, requirePassword: mode == AuthenticationPassword, rejected: options.rejected,
 	}
 
 	// The driver has a bounded connection timeout but no context-aware session constructor.
@@ -127,12 +182,12 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, ctx.Err()
 	case r := <-ready:
 		if r.err != nil {
-			if mode == AuthenticationPassword {
-				return nil, errors.New("could not connect or authenticate to the CQL endpoint; verify the endpoint, CA bundle, authentication mode and credential files")
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			return nil, fmt.Errorf("connect to CQL endpoint: %w", r.err)
+			return nil, errors.New("could not connect or authenticate to the CQL endpoint; verify the endpoint, CA bundle, authentication mode and credential files")
 		}
-		return &Client{session: r.session, authKeyspace: keyspace, passwordMode: mode == AuthenticationPassword}, nil
+		return &Client{session: r.session, authKeyspace: keyspace, connection: cfg, authenticatedRole: authenticatedRole, passwordAuth: passwordAuth}, nil
 	}
 }
 
@@ -197,6 +252,7 @@ type verifiedTLSDialer struct {
 	cert            tls.Certificate
 	timeout         time.Duration
 	requirePassword bool
+	rejected        *atomic.Bool
 }
 
 func (d verifiedTLSDialer) DialHost(ctx context.Context, host *gocql.HostInfo) (*gocql.DialedHost, error) {
@@ -222,13 +278,42 @@ func (d verifiedTLSDialer) DialHost(ctx context.Context, host *gocql.HostInfo) (
 		return nil, errors.New("TLS server did not request a client certificate")
 	}
 	if d.requirePassword {
-		conn = &passwordConnection{Conn: conn}
+		conn = &passwordConnection{Conn: conn, rejected: d.rejected}
 	}
 	return &gocql.DialedHost{Conn: conn, DisableCoalesce: true}, nil
 }
 
 type passwordAuthenticator struct {
 	username, password string
+}
+
+type passwordSnapshot struct{ value string }
+
+type livePasswordAuthenticator struct {
+	username string
+	current  atomic.Pointer[passwordSnapshot]
+}
+
+func newLivePasswordAuthenticator(username, password string) *livePasswordAuthenticator {
+	authenticator := &livePasswordAuthenticator{username: username}
+	authenticator.setPassword(password)
+	return authenticator
+}
+
+func (a *livePasswordAuthenticator) setPassword(password string) {
+	a.current.Store(&passwordSnapshot{value: password})
+}
+
+func (a *livePasswordAuthenticator) Challenge(class []byte) ([]byte, gocql.Authenticator, error) {
+	password := a.current.Load()
+	if password == nil {
+		return nil, nil, errors.New("password authentication state is unavailable")
+	}
+	return (passwordAuthenticator{username: a.username, password: password.value}).Challenge(class)
+}
+
+func (*livePasswordAuthenticator) Success([]byte) error {
+	return errors.New("password authentication was not negotiated")
 }
 
 func (a passwordAuthenticator) Challenge(class []byte) ([]byte, gocql.Authenticator, error) {
@@ -285,8 +370,8 @@ func (c *Client) exists(ctx context.Context, stmt string, args ...any) (bool, er
 }
 
 func (c *Client) queryError(operation string, err error) error {
-	if err == nil || !c.passwordMode {
-		return err
+	if err == nil {
+		return nil
 	}
 	if errors.Is(err, context.Canceled) {
 		return context.Canceled

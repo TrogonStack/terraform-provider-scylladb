@@ -49,6 +49,8 @@ for db in "$@"; do
         SCYLLADB_CQL_TEST_PASSWORD_FILE="$password_file" \
             go test -count=1 -v -run '^TestLive' ./internal/cql
         test/integration/terraform.sh "$db" "$fixture" "$scratch/provider"
+        test/integration/keyspace.sh "$db" "$fixture" "$scratch/provider"
+        test/integration/role-password.sh "$db" "$fixture" "$scratch/provider"
         test/integration/fixture.sh stop "$db" "$fixture"
         echo "CQL and Terraform lifecycle passed for $db/$mode."
     done

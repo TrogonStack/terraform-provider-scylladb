@@ -6,16 +6,19 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 // The driver accepts READY without consulting its authenticator. Guard each
 // transport until AUTH_SUCCESS so pool growth and reconnects cannot bypass SASL.
 type passwordConnection struct {
 	net.Conn
-	mu            sync.Mutex
-	header        []byte
-	remaining     int64
-	authenticated bool
+	mu                sync.Mutex
+	header            []byte
+	remaining         int64
+	authenticated     bool
+	passwordRequested bool
+	rejected          *atomic.Bool
 }
 
 func (c *passwordConnection) Read(p []byte) (int, error) {
@@ -57,6 +60,28 @@ func (c *passwordConnection) Read(p []byte) (int, error) {
 	c.authenticated = header[4] == 16
 	c.header = header[:]
 	c.remaining = int64(length)
+	if c.rejected != nil && header[1] == 0 {
+		switch {
+		case header[4] == 3 && length >= 2 && length <= 4096:
+			body := make([]byte, length)
+			if _, err := io.ReadFull(c.Conn, body); err != nil {
+				return 0, err
+			}
+			c.passwordRequested = int(binary.BigEndian.Uint16(body[:2])) == len(body)-2 && string(body[2:]) == "org.apache.cassandra.auth.PasswordAuthenticator"
+			c.header = append(c.header, body...)
+			c.remaining = 0
+		case header[4] == 0 && c.passwordRequested && length >= 6 && length <= 64*1024:
+			body := make([]byte, length)
+			if _, err := io.ReadFull(c.Conn, body); err != nil {
+				return 0, err
+			}
+			if binary.BigEndian.Uint32(body[:4]) == 0x0100 && int(binary.BigEndian.Uint16(body[4:6])) == len(body)-6 {
+				c.rejected.Store(true)
+			}
+			c.header = append(c.header, body...)
+			c.remaining = 0
+		}
+	}
 	return c.copyHeader(p), nil
 }
 
